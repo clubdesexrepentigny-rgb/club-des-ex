@@ -1672,9 +1672,13 @@ function EmployeeView({ sheet, setSheet, prevFinsPM, employee, onLogout, showToa
         <button className={empTab==="caisse"?"active":""} onClick={()=>setEmpTab("caisse")}>
           💰 Ma Caisse
         </button>
+        <button className={empTab==="inventaire"?"active":""} onClick={()=>setEmpTab("inventaire")}>
+          📦 Inventaire
+        </button>
       </div>
 
       <div className="main">
+        {empTab === "inventaire" && <EmployeeInventory />}
         {empTab === "ticket" && (
           <EmployeeTicket
             sheet={sheet}
@@ -2513,7 +2517,7 @@ function ManagerView({ sheet, setSheet, prevFinsPM, inventory, setInventory, his
       <div className="main">
         {tab==="today"      && <ManagerToday sheet={sheet} prevFinsPM={prevFinsPM} onApply={applyDeduction} anomalies={anomalies} />}
         {tab==="anomalies"  && <ManagerAnomalies anomalies={anomalies} history={history} />}
-        {tab==="inventory"  && <ManagerInventory inventory={inventory} setInventory={setInventory} showToast={showToast} />}
+        {tab==="inventory"  && <ManagerInventory inventory={inventory} setInventory={setInventory} showToast={showToast} history={history} />}
         {tab==="commandes"  && <ManagerCommandes inventory={inventory} setInventory={setInventory} showToast={showToast} />}
         {tab==="depots"     && <ManagerDepots today={TODAY()} />}
         {tab==="semaine"    && <ManagerSemaine history={history} today={TODAY()} />}
@@ -5921,8 +5925,264 @@ function ManagerAnomalies({ anomalies, history }) {
   );
 }
 
-function ManagerInventory({ inventory, setInventory, showToast }) {
+// ─── INVENTAIRE SELON LE RÔLE (v2) ────────────────────────────────────────────
+// computeInvStats : consommation par produit, calculée comme la déduction d'inventaire
+// (ventes régulières, forts en onces, vins, produits ajoutés, ingrédients de cocktails).
+const INV_LOW = 5;
+const invFmt = (n) => (Math.round((parseFloat(n)||0) * 10) / 10).toLocaleString("fr-CA");
+
+const computeInvStats = (history, today) => {
+  const shift = (ds, n) => { const d = new Date(ds+"T12:00:00"); d.setDate(d.getDate()+n); return d.toISOString().slice(0,10); };
+  const from30 = shift(today, -30), from7 = shift(today, -7);
+  let cocktailsList = [], customProds = [];
+  try { cocktailsList = loadCocktails() || []; } catch {}
+  try { customProds = loadCustomProducts() || []; } catch {}
+  const map = {};
+  let days30 = 0, days7 = 0;
+  (history || []).forEach(sheet => {
+    if (!sheet || !sheet.date || sheet.date < from30 || sheet.date > today) return;
+    const in7 = sheet.date >= from7;
+    days30++; if (in7) days7++;
+    const add = (section, id, qty) => {
+      const q = parseFloat(qty) || 0;
+      if (!q) return;
+      const k = section+":"+id;
+      if (!map[k]) map[k] = { c7:0, c30:0 };
+      map[k].c30 += q; if (in7) map[k].c7 += q;
+    };
+    ALL_REGULAR_ITEMS.forEach(n => add("regular", n, sheet.regular?.[n]?.total));
+    BUG_ITEMS.forEach(b => add("bugs", b.id,
+      ((parseFloat(sheet.bugs?.[b.id]?.venteAM)||0) + (parseFloat(sheet.bugs?.[b.id]?.ventePM)||0)) * (b.oz || 1)));
+    VIN_ITEMS.forEach(v => add("vins", v.id,
+      (parseFloat(sheet.vins?.[v.id]?.venteAM)||0) + (parseFloat(sheet.vins?.[v.id]?.ventePM)||0)));
+    customProds.forEach(p => {
+      const d = sheet.customProducts?.[p.id];
+      add("regular", p.id, (parseFloat(d?.am)||0) + (parseFloat(d?.pm)||0));
+    });
+    cocktailsList.forEach(ck => {
+      const d = sheet.cocktails?.[ck.id];
+      const sold = (parseFloat(d?.am)||0) + (parseFloat(d?.pm)||0);
+      if (!sold) return;
+      (ck.ingredients || []).forEach(ing => {
+        const q = sold * (ing.qty || 1);
+        if (ing.type === "bug") add("bugs", ing.key, q * (BUG_ITEMS.find(b => b.id === ing.key)?.oz || 1));
+        else if (ing.type === "vin") add("vins", ing.key, q);
+        else if (ing.type === "regular") add("regular", ing.key, q);
+      });
+    });
+  });
+  const get = (section, id) => {
+    const m = map[section+":"+id] || { c7:0, c30:0 };
+    return { c7: m.c7, c30: m.c30, avg: days30 > 0 ? m.c30 / days30 : 0 };
+  };
+  return { get, days30, days7 };
+};
+
+// Liste de tous les produits suivis dans l'inventaire, avec libellé et unité
+const invAllItems = (inventory) => {
+  let customProds = [];
+  try { customProds = loadCustomProducts() || []; } catch {}
+  const items = [];
+  ALL_REGULAR_ITEMS.forEach(n => items.push({ section:"regular", id:n, label:n, unit:"" }));
+  customProds.forEach(p => {
+    if (inventory.regular?.[p.id] !== undefined) items.push({ section:"regular", id:p.id, label:p.name || p.id, unit:"" });
+  });
+  BUG_ITEMS.forEach(b => items.push({ section:"bugs", id:b.id, label:b.label, unit:" oz" }));
+  VIN_ITEMS.forEach(v => items.push({ section:"vins", id:v.id, label:v.label, unit:"" }));
+  const untracked = customProds.filter(p => inventory.regular?.[p.id] === undefined);
+  return { items, untracked };
+};
+
+// Tableau de bord du gérant : moyennes, consommations récentes, bas stocks, hors inventaire
+function InventoryInsights({ inventory, history }) {
+  const today = TODAY();
+  const stats = computeInvStats(history, today);
+  const { items, untracked } = invAllItems(inventory);
+  const rows = items.map(it => {
+    const stock = parseFloat(inventory[it.section]?.[it.id]) || 0;
+    const s = stats.get(it.section, it.id);
+    return { ...it, stock, ...s, daysLeft: s.avg > 0 ? stock / s.avg : null };
+  });
+  const out   = rows.filter(r => r.stock <= 0).sort((a,b) => b.c7 - a.c7 || b.c30 - a.c30);
+  const watch = rows.filter(r => r.stock > 0 && (r.stock <= INV_LOW || (r.daysLeft !== null && r.daysLeft <= 7)))
+    .sort((a,b) => (a.daysLeft ?? 9999) - (b.daysLeft ?? 9999) || a.stock - b.stock).slice(0, 12);
+  const recent = rows.filter(r => r.c7 > 0).sort((a,b) => b.c7 - a.c7).slice(0, 12);
+  const untrackedRows = untracked.map(p => ({ id:p.id, label:p.name || p.id, ...stats.get("regular", p.id) }));
+
+  const tile = (label, val, color) => (
+    <div key={label} style={{background:"var(--card)",border:"1px solid var(--border)",borderRadius:8,
+      padding:"12px 14px",textAlign:"center"}}>
+      <div style={{fontSize:".72rem",color:"var(--muted)",marginBottom:4}}>{label}</div>
+      <div style={{fontFamily:"var(--font-head)",fontSize:"1.3rem",color}}>{val}</div>
+    </div>
+  );
+  const right = { textAlign:"right" };
+  const daysTxt = (r) => r.daysLeft === null ? "—" : r.daysLeft < 1 ? "moins de 1 j" : `${invFmt(r.daysLeft)} j`;
+
+  return (
+    <>
+      <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(150px,1fr))",gap:10,marginBottom:14}}>
+        {tile("⛔ Hors inventaire", out.length, out.length ? "var(--red)" : "var(--green)")}
+        {tile("🔻 Stocks à surveiller", watch.length, watch.length ? "var(--orange)" : "var(--green)")}
+        {tile("📅 Journées analysées (30 j)", stats.days30, "var(--text)")}
+        {tile("📦 Produits suivis", rows.length, "var(--text)")}
+      </div>
+
+      {stats.days30 === 0 && (
+        <div style={{color:"var(--muted)",fontSize:".8rem",marginBottom:14,textAlign:"center"}}>
+          Aucune journée enregistrée dans les 30 derniers jours : les moyennes et les consommations
+          apparaîtront dès que des journées seront archivées.
+        </div>
+      )}
+
+      <div className="card">
+        <div className="card-header"><h3>🔻 Plus bas stocks</h3></div>
+        <div className="card-body" style={{padding:0,overflowX:"auto"}}>
+          {watch.length === 0 ? (
+            <div style={{padding:14,color:"var(--muted)",fontSize:".82rem"}}>Aucun stock bas pour le moment.</div>
+          ) : (
+            <table>
+              <thead><tr><th>Produit</th><th style={right}>En stock</th><th style={right}>Moyenne / jour</th>
+                <th style={right}>7 derniers jours</th><th style={right}>Jours restants</th></tr></thead>
+              <tbody>
+                {watch.map(r => (
+                  <tr key={r.section+r.id}>
+                    <td>{r.label}</td>
+                    <td style={{...right,fontWeight:700,color:r.stock<=INV_LOW?"var(--red)":"var(--text)"}}>{invFmt(r.stock)}{r.unit}</td>
+                    <td style={right}>{invFmt(r.avg)}{r.unit}</td>
+                    <td style={right}>{invFmt(r.c7)}{r.unit}</td>
+                    <td style={{...right,fontWeight:600,color:r.daysLeft!==null&&r.daysLeft<=3?"var(--red)":"var(--orange)"}}>{daysTxt(r)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-header"><h3>⛔ Produits hors inventaire</h3></div>
+        <div className="card-body" style={{padding:0,overflowX:"auto"}}>
+          {out.length === 0 && untrackedRows.length === 0 ? (
+            <div style={{padding:14,color:"var(--muted)",fontSize:".82rem"}}>Tous les produits ont du stock.</div>
+          ) : (
+            <table>
+              <thead><tr><th>Produit</th><th>Situation</th><th style={right}>Moyenne / jour</th>
+                <th style={right}>7 derniers jours</th></tr></thead>
+              <tbody>
+                {out.map(r => (
+                  <tr key={r.section+r.id}>
+                    <td>{r.label}</td>
+                    <td style={{color:"var(--red)"}}>Stock à 0</td>
+                    <td style={right}>{invFmt(r.avg)}{r.unit}</td>
+                    <td style={right}>{invFmt(r.c7)}{r.unit}</td>
+                  </tr>
+                ))}
+                {untrackedRows.map(r => (
+                  <tr key={"u"+r.id}>
+                    <td>{r.label}</td>
+                    <td style={{color:"var(--orange)"}}>Vendu, mais non suivi dans l'inventaire</td>
+                    <td style={right}>{invFmt(r.avg)}</td>
+                    <td style={right}>{invFmt(r.c7)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="card-header"><h3>🔥 Consommations récentes (7 derniers jours)</h3></div>
+        <div className="card-body" style={{padding:0,overflowX:"auto"}}>
+          {recent.length === 0 ? (
+            <div style={{padding:14,color:"var(--muted)",fontSize:".82rem"}}>Aucune vente enregistrée dans les 7 derniers jours.</div>
+          ) : (
+            <table>
+              <thead><tr><th>Produit</th><th style={right}>7 derniers jours</th><th style={right}>Moyenne / jour</th>
+                <th style={right}>En stock</th><th style={right}>Jours restants</th></tr></thead>
+              <tbody>
+                {recent.map(r => (
+                  <tr key={r.section+r.id}>
+                    <td>{r.label}</td>
+                    <td style={{...right,fontWeight:700,color:"var(--accent)"}}>{invFmt(r.c7)}{r.unit}</td>
+                    <td style={right}>{invFmt(r.avg)}{r.unit}</td>
+                    <td style={{...right,color:r.stock<=INV_LOW?"var(--red)":"var(--text)"}}>{invFmt(r.stock)}{r.unit}</td>
+                    <td style={right}>{daysTxt(r)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+
+      <div style={{color:"var(--muted)",fontSize:".72rem",margin:"-4px 0 14px 4px"}}>
+        Moyenne / jour = consommation des journées enregistrées dans les 30 derniers jours, divisée par le nombre de ces journées.
+        Jours restants = stock ÷ moyenne. Les forts sont en onces.
+      </div>
+    </>
+  );
+}
+
+// Vue employé : chiffres de base seulement, en lecture seule
+function EmployeeInventory() {
+  let inventory;
+  try { inventory = migrateInventory(load("inventory", null)); } catch { inventory = emptyInventory(); }
+  const { items } = invAllItems(inventory);
+  const customItems = items.filter(i => i.section === "regular" && !ALL_REGULAR_ITEMS.includes(i.id));
+  const groups = [
+    ["🍺 Petites Bières", PETITES_BIERES.map(n => ({section:"regular",id:n,label:n,unit:""}))],
+    ["🍺 Grosses Bières", GROSSES_BIERES.map(n => ({section:"regular",id:n,label:n,unit:""}))],
+    ["🍻 Autres Bières",  AUTRES_BIERES.map(n => ({section:"regular",id:n,label:n,unit:""}))],
+    ["🥃 Forts (en onces)", items.filter(i => i.section === "bugs")],
+    ["🍷 Vins & Spiritueux", items.filter(i => i.section === "vins")],
+    ["🥤 Autres Boissons", AUTRES_BOISSONS.map(n => ({section:"regular",id:n,label:n,unit:""}))],
+    ["🍗 Nourriture", NOURRITURE.map(n => ({section:"regular",id:n,label:n,unit:""}))],
+    ["➕ Produits ajoutés", customItems],
+  ].filter(g => g[1].length > 0);
+  return (
+    <>
+      <div style={{color:"var(--muted)",fontSize:".79rem",marginBottom:12}}>
+        📦 Quantités en stock — consultation seulement.
+        {inventory.lastUpdated ? ` Dernière mise à jour : ${inventory.lastUpdated}` : ""}
+      </div>
+      {groups.map(([title, list]) => (
+        <div className="card" key={title}>
+          <div className="card-header"><h3>{title}</h3></div>
+          <div className="card-body">
+            <div className="inv-grid">
+              {list.map(it => {
+                const qty = parseFloat(inventory[it.section]?.[it.id]) || 0;
+                const low = qty <= INV_LOW;
+                return (
+                  <div className={`inv-item ${low?"low":""}`} key={it.section+it.id}>
+                    <div>
+                      <div style={{fontSize:".79rem",color:low?"var(--red)":"var(--text)",fontWeight:500}}>{it.label}</div>
+                      {low && <div style={{fontSize:".65rem",color:"var(--red)"}}>{qty <= 0 ? "⛔ Épuisé" : "⚠ Stock bas"}</div>}
+                    </div>
+                    <div style={{fontWeight:700,fontSize:"1rem",color:low?"var(--red)":"var(--accent)"}}>
+                      {invFmt(qty)}{it.unit}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      ))}
+    </>
+  );
+}
+
+function ManagerInventory({ inventory, setInventory, showToast, history }) {
   const LOW = 5;
+  const invStats = computeInvStats(history, TODAY()); // v2 — moyennes par produit
+  const statLine = (section, key, unit) => {
+    const st = invStats.get(section, key);
+    if (!st.c30) return null;
+    return <div style={{fontSize:".64rem",color:"var(--muted)"}}>moy. {invFmt(st.avg)}{unit}/j · 7 j : {invFmt(st.c7)}{unit}</div>;
+  };
 
   // Generic setter for regular/vins (integer units)
   const setQty = (section, key, val) => {
@@ -5948,6 +6208,7 @@ function ManagerInventory({ inventory, setInventory, showToast }) {
             <div>
               <div style={{fontSize:".79rem",color:low?"var(--red)":"var(--text)",fontWeight:500}}>{label}</div>
               {low && <div style={{fontSize:".65rem",color:"var(--red)"}}>⚠ Stock bas</div>}
+              {statLine(section, key, "")}
             </div>
             <input type="number" min="0" value={qty} style={{width:60}}
               onChange={e=>setQty(section,key,e.target.value)} />
@@ -6001,6 +6262,7 @@ function ManagerInventory({ inventory, setInventory, showToast }) {
                         {bug.label}
                       </div>
                       <div style={{fontSize:".66rem",color:"var(--muted)"}}>{bug.oz} oz/vente</div>
+                      {statLine("bugs", bug.id, " oz")}
                       {low && <div style={{fontSize:".65rem",color:"var(--red)"}}>⚠ Stock bas</div>}
                     </div>
                     <div style={{display:"flex",flexDirection:"column",alignItems:"flex-end",gap:2}}>
@@ -6026,6 +6288,7 @@ function ManagerInventory({ inventory, setInventory, showToast }) {
         </div>
         <button className="btn btn-green" onClick={()=>showToast("💾 Inventaire sauvegardé!","ok")}>💾 Sauvegarder</button>
       </div>
+      <InventoryInsights inventory={inventory} history={history} />
       <div className="card"><div className="card-header"><h3>🍺 Petites Bières</h3></div><div className="card-body">{invSection(PETITES_BIERES,"regular")}</div></div>
       <div className="card"><div className="card-header"><h3>🍺 Grosses Bières</h3></div><div className="card-body">{invSection(GROSSES_BIERES,"regular")}</div></div>
       <div className="card"><div className="card-header"><h3>🍻 Autres Bières</h3></div><div className="card-body">{invSection(AUTRES_BIERES,"regular")}</div></div>
