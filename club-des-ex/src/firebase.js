@@ -14,7 +14,7 @@ const firebaseConfig = {
 const app  = initializeApp(firebaseConfig);
 const db   = getFirestore(app, "default");
 const auth = getAuth(app);
-const BAR_ID = "club_des_ex";
+const BAR_ID = "club_des_ex_v2";
 
 // ── File d'attente locale pour les écritures hors-ligne ──────────────────────
 const QUEUE_KEY = "__fb_queue__";
