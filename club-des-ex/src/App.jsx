@@ -3918,7 +3918,299 @@ const ALL_ORDERABLE = [
 
 // ─── MANAGER DÉPÔTS ──────────────────────────────────────────────────────────
 
+// ─── DÉTAIL COMPLET D'UNE JOURNÉE (v2) ────────────────────────────────────────
+// Fenêtre en lecture seule : affiche tout ce qui a été enregistré pour une date
+// (dépôt, caisses AM/PM, ventes, fort, vins, promos, cocktails, commentaire).
+function DayDetailModal({ date, onClose }) {
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === "Escape") onClose(); };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const clone = (v) => { try { return JSON.parse(JSON.stringify(v)); } catch { return null; } };
+  let sheet = null;
+  try {
+    const raw = load("sheet_"+date, null)
+      || (load("history", []) || []).find(h => h && h.date === date) || null;
+    sheet = raw ? migrateSheet(clone(raw)) : null;
+  } catch { sheet = null; }
+  const depot = loadDepot(date) || {};
+
+  const num   = (v) => parseFloat(v) || 0;
+  const has   = (v) => v !== "" && v !== null && v !== undefined;
+  const money = (v) => has(v) ? `${num(v).toFixed(2)} $` : "—";
+  const txt   = (v) => has(v) ? String(v) : "—";
+  const fmtTs = (ts) => {
+    if (!has(ts)) return "—";
+    const n = Number(ts);
+    if (!isNaN(n) && n > 1e11) return new Date(n).toLocaleString("fr-CA");
+    return String(ts);
+  };
+  const longDate = (() => {
+    try {
+      return new Date(date+"T12:00:00").toLocaleDateString("fr-CA",
+        { weekday:"long", day:"numeric", month:"long", year:"numeric" });
+    } catch { return date; }
+  })();
+
+  const Section = ({ title, children }) => (
+    <div className="card" style={{marginBottom:12}}>
+      <div className="card-header"><h3>{title}</h3></div>
+      <div className="card-body" style={{padding:0,overflowX:"auto"}}>{children}</div>
+    </div>
+  );
+  const kv = (label, value, strong) => (
+    <tr key={label}>
+      <td style={{padding:"6px 12px",color:"var(--muted)"}}>{label}</td>
+      <td style={{padding:"6px 12px",textAlign:"right",fontWeight:strong?700:500,
+        color:strong?"var(--accent)":undefined}}>{value}</td>
+    </tr>
+  );
+  const c = (v) => <td style={{textAlign:"center"}}>{v}</td>;
+
+  // ── Dépôt ──
+  const dLoto = num(depot.lotoQuebec);
+  const dSum  = num(depot.coffre) + num(depot.guichet) + num(depot.caisse) + num(depot.mathieu);
+  const depotHasData = ["lotoQuebec","coffre","guichet","caisse","mathieu","soumisTs"].some(k => has(depot[k]));
+  const balanced = dLoto > 0 && Math.abs(dSum - dLoto) < 0.01;
+
+  // ── Ventes régulières ──
+  const regularGroups = [
+    ["🍺 Petites Bières", PETITES_BIERES], ["🍺 Grosses Bières", GROSSES_BIERES],
+    ["🍻 Autres Bières", AUTRES_BIERES],   ["🥤 Autres Boissons", AUTRES_BOISSONS],
+    ["🍗 Nourriture", NOURRITURE],
+  ];
+  const regular = sheet?.regular || {};
+  const regUsed = (n) => { const r = regular[n]; return r && (has(r.am) || has(r.pm) || num(r.total) > 0); };
+  const known = new Set(regularGroups.flatMap(g => g[1]));
+  const otherRegular = Object.keys(regular).filter(n => !known.has(n));
+  const regTable = (title, names) => {
+    const rows = names.filter(regUsed);
+    if (!rows.length) return null;
+    return (
+      <Section title={title} key={title}>
+        <table>
+          <thead><tr><th>Article</th><th>AM</th><th>PM</th><th>Total</th></tr></thead>
+          <tbody>
+            {rows.map(n => (
+              <tr key={n}><td>{n}</td>{c(txt(regular[n].am))}{c(txt(regular[n].pm))}
+                <td className="total-cell">{num(regular[n].total)}</td></tr>
+            ))}
+          </tbody>
+        </table>
+      </Section>
+    );
+  };
+
+  // ── Produits personnalisés et cocktails ──
+  let customDefs = [], cocktailDefs = [];
+  try { customDefs = loadCustomProducts() || []; } catch {}
+  try { cocktailDefs = loadCocktails() || []; } catch {}
+  const nameOf = (defs, id) => defs.find(x => x.id === id)?.name || id;
+  const amPmRows = (obj, defs) => Object.entries(obj || {})
+    .filter(([,d]) => d && (has(d.am) || has(d.pm) || num(d.total) > 0))
+    .map(([id,d]) => (
+      <tr key={id}><td>{nameOf(defs,id)}</td>{c(txt(d.am))}{c(txt(d.pm))}
+        <td className="total-cell">{num(d.total)}</td></tr>
+    ));
+  const customRows   = amPmRows(sheet?.customProducts, customDefs);
+  const cocktailRows = amPmRows(sheet?.cocktails, cocktailDefs);
+
+  // ── Fort et vins ──
+  const measUsed = (d) => d && (has(d.debutAM) || has(d.finAM) || has(d.debutPM) || has(d.finPM)
+    || num(d.venteAM) || num(d.ventePM) || (d.remplacements||[]).length > 0);
+  const measTable = (title, items, data, firstCol) => {
+    const ids = [...items.map(i => i.id), ...Object.keys(data||{}).filter(k => !items.some(i => i.id === k))];
+    const rows = ids.filter(id => measUsed(data?.[id]));
+    if (!rows.length) return null;
+    return (
+      <Section title={title}>
+        <table>
+          <thead><tr><th>{firstCol}</th><th>Début AM</th><th>Fin AM</th><th>Début PM</th><th>Fin PM</th>
+            <th>V.AM</th><th>V.PM</th><th>Total</th></tr></thead>
+          <tbody>
+            {rows.map(id => {
+              const d = data[id];
+              const repls = d.remplacements || [];
+              return (
+                <React.Fragment key={id}>
+                  <tr>
+                    <td>{items.find(i => i.id === id)?.label || id}
+                      {repls.length > 0 && <span style={{color:"var(--accent)",fontSize:".68rem",marginLeft:4}}>🔄×{repls.length}</span>}
+                    </td>
+                    {c(txt(d.debutAM))}{c(txt(d.finAM))}{c(txt(d.debutPM))}{c(txt(d.finPM))}
+                    {c(num(d.venteAM))}{c(num(d.ventePM))}
+                    <td className="total-cell">{Math.round((num(d.venteAM)+num(d.ventePM))*100)/100}</td>
+                  </tr>
+                  {repls.map((r,i) => (
+                    <tr key={id+"r"+i} style={{background:"rgba(232,160,32,.05)"}}>
+                      <td colSpan={8} style={{fontSize:".7rem",color:"var(--accent)",paddingLeft:16}}>
+                        🔄 {txt(r.ts)} (shift {txt(r.shift)}) — {txt(r.avant)}g → {txt(r.apres)}g · {txt(r.par)}
+                      </td>
+                    </tr>
+                  ))}
+                </React.Fragment>
+              );
+            })}
+          </tbody>
+        </table>
+      </Section>
+    );
+  };
+
+  // ── Promos et divers ──
+  const amPm = [
+    ["🕔 Happy Hour", sheet?.happyHour], ["🥃 Plateaux de shooters", sheet?.plateauxShooter],
+    ["🏷 Promo shooters", sheet?.promoShooter], ["🏷 Promo bière", sheet?.promoBiere],
+    ["🏷 Promo vin", sheet?.promoVin],
+  ].filter(([,o]) => o && (has(o.AM) || has(o.PM)));
+  const hasBouteilles = has(sheet?.bouteilleDebut) || has(sheet?.bouteilleFin);
+
+  // ── Caisses ──
+  const caisseCard = (sh) => {
+    const k = sheet?.caisse?.[sh];
+    if (!k) return null;
+    const used = ["argentRecu","machinesSous","argentCoffre","coupons","factures","soumiseTs","note"].some(f => has(k[f]))
+      || num(k.venteCalculee) !== 0 || num(k.totalCaisse) !== 0;
+    if (!used) return null;
+    return (
+      <Section title={`💵 Caisse ${sh}`} key={sh}>
+        <table><tbody>
+          {kv("Argent reçu", money(k.argentRecu))}
+          {kv("Machines à sous", money(k.machinesSous))}
+          {kv("Argent au coffre", money(k.argentCoffre))}
+          {kv("Coupons (déduits)", money(k.coupons))}
+          {kv("Factures (déduites)", money(k.factures))}
+          {kv("Ventes calculées", money(k.venteCalculee))}
+          {kv("Total caisse", money(k.totalCaisse), true)}
+          {kv("Soumise par", txt(k.soumisePar))}
+          {kv("Soumise le", fmtTs(k.soumiseTs))}
+          {has(k.note) && kv("Note", String(k.note))}
+        </tbody></table>
+      </Section>
+    );
+  };
+
+  const nothing = !sheet && !depotHasData;
+
+  return (
+    <div onClick={onClose} style={{position:"fixed",inset:0,background:"rgba(0,0,0,.8)",zIndex:1000,
+      overflowY:"auto",padding:"20px 10px"}}>
+      <div onClick={e=>e.stopPropagation()} style={{maxWidth:900,margin:"0 auto",background:"var(--bg, #0f0f0f)",
+        border:"2px solid var(--accent)",borderRadius:14,padding:14}}>
+
+        <div style={{position:"sticky",top:0,zIndex:2,background:"var(--surface)",border:"1px solid var(--accent)",
+          borderRadius:8,padding:12,marginBottom:14,display:"flex",gap:20,flexWrap:"wrap",alignItems:"center"}}>
+          <div>
+            <div style={{fontSize:".72rem",color:"var(--muted)"}}>Détail de la journée</div>
+            <div style={{fontWeight:700,color:"var(--accent)",fontSize:"1rem",textTransform:"capitalize"}}>{longDate}</div>
+          </div>
+          <div>
+            <div style={{fontSize:".72rem",color:"var(--muted)"}}>AM</div>
+            <div style={{fontWeight:600}}>{txt(sheet?.nomAM)}</div>
+          </div>
+          <div>
+            <div style={{fontSize:".72rem",color:"var(--muted)"}}>PM</div>
+            <div style={{fontWeight:600}}>{txt(sheet?.nomPM)}</div>
+          </div>
+          <button className="btn btn-ghost" style={{marginLeft:"auto",fontSize:".78rem"}} onClick={onClose}>✕ Fermer</button>
+        </div>
+
+        {nothing && (
+          <div style={{textAlign:"center",color:"var(--muted)",padding:30}}>
+            Aucune donnée enregistrée sur cet appareil pour cette journée.
+          </div>
+        )}
+
+        {depotHasData && (
+          <Section title="💰 Dépôt">
+            <table><tbody>
+              {kv("🎰 Machines (Loto-Québec)", money(depot.lotoQuebec), true)}
+              {kv("🔒 Coffre", money(depot.coffre))}
+              {kv("🏧 Guichet", money(depot.guichet))}
+              {kv("💵 Caisse", money(depot.caisse))}
+              {kv("Mathieu", money(depot.mathieu))}
+              {kv("Somme répartie", `${dSum.toFixed(2)} $`)}
+              {kv("Écart avec les machines", dLoto > 0 ? `${(dSum - dLoto).toFixed(2)} $` : "—")}
+              {kv("Statut", !has(depot.soumisTs) ? "Non soumis" : balanced ? "✓ Balancé" : "⚠ Écart")}
+              {kv("Soumis par", txt(depot.soumisePar))}
+              {kv("Soumis le", fmtTs(depot.soumisTs))}
+            </tbody></table>
+          </Section>
+        )}
+
+        {!sheet && depotHasData && (
+          <div style={{textAlign:"center",color:"var(--muted)",padding:16,fontSize:".82rem"}}>
+            Aucune feuille de vente enregistrée sur cet appareil pour cette journée.
+          </div>
+        )}
+
+        {sheet && (
+          <>
+            {caisseCard("AM")}
+            {caisseCard("PM")}
+
+            {regularGroups.map(([title, names]) => regTable(title, names))}
+            {regTable("📦 Autres articles", otherRegular)}
+
+            {customRows.length > 0 && (
+              <Section title="➕ Produits ajoutés">
+                <table>
+                  <thead><tr><th>Article</th><th>AM</th><th>PM</th><th>Total</th></tr></thead>
+                  <tbody>{customRows}</tbody>
+                </table>
+              </Section>
+            )}
+
+            {measTable("🥃 Bouteilles de Fort", BUG_ITEMS, sheet.bugs, "Bug")}
+            {measTable("🍷 Vins & Spiritueux", VIN_ITEMS, sheet.vins, "Article")}
+
+            {cocktailRows.length > 0 && (
+              <Section title="🍹 Cocktails">
+                <table>
+                  <thead><tr><th>Cocktail</th><th>AM</th><th>PM</th><th>Total</th></tr></thead>
+                  <tbody>{cocktailRows}</tbody>
+                </table>
+              </Section>
+            )}
+
+            {(amPm.length > 0 || hasBouteilles) && (
+              <Section title="🏷 Promos et divers">
+                <table>
+                  <thead><tr><th>Élément</th><th>AM</th><th>PM</th></tr></thead>
+                  <tbody>
+                    {amPm.map(([label,o]) => (
+                      <tr key={label}><td>{label}</td>{c(txt(o.AM))}{c(txt(o.PM))}</tr>
+                    ))}
+                    {hasBouteilles && (
+                      <tr><td>Bouteilles (début → fin)</td>
+                        <td colSpan={2} style={{textAlign:"center"}}>{txt(sheet.bouteilleDebut)} → {txt(sheet.bouteilleFin)}</td></tr>
+                    )}
+                  </tbody>
+                </table>
+              </Section>
+            )}
+
+            {has(sheet.commentaire) && (
+              <div className="card" style={{marginBottom:12}}>
+                <div className="card-header"><h3>💬 Commentaire</h3></div>
+                <div className="card-body" style={{color:"var(--muted)",whiteSpace:"pre-wrap"}}>{sheet.commentaire}</div>
+              </div>
+            )}
+          </>
+        )}
+
+        <div style={{textAlign:"center",marginTop:6}}>
+          <button className="btn btn-ghost" onClick={onClose}>✕ Fermer</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function ManagerDepots({ today }) {
+  const [detailDate, setDetailDate] = useState(null); // v2 — journée ouverte en détail
   const [viewMode, setViewMode] = useState("semaine"); // semaine | mois | tous
   const [selectedWeek, setSelectedWeek] = useState(() => {
     // Trouver le lundi de la semaine courante
@@ -4046,6 +4338,14 @@ function ManagerDepots({ today }) {
         </div>
       )}
 
+      {detailDate && <DayDetailModal date={detailDate} onClose={()=>setDetailDate(null)} />}
+
+      {depots.length > 0 && (
+        <div style={{fontSize:".78rem",color:"var(--muted)",margin:"0 0 8px 4px"}}>
+          🔍 Cliquez sur une journée pour voir tout ce qui a été enregistré ce jour-là.
+        </div>
+      )}
+
       {/* Tableau des dépôts */}
       {depots.length === 0 ? (
         <div style={{textAlign:"center",color:"var(--muted)",padding:40}}>
@@ -4076,11 +4376,13 @@ function ManagerDepots({ today }) {
                   const balanced = loto > 0 && Math.abs(sum - loto) < 0.01;
                   const isToday = d.date === today;
                   return (
-                    <tr key={d.date} style={{
+                    <tr key={d.date} title="Voir le détail complet de cette journée"
+                      onClick={()=>setDetailDate(d.date)} style={{
+                      cursor:"pointer",
                       background: isToday ? "rgba(232,160,32,.04)" : undefined,
                     }}>
                       <td style={{fontWeight: isToday?700:400, fontSize:".85rem"}}>
-                        {fmtFull(d.date)}
+                        🔍 {fmtFull(d.date)}
                         {isToday && <span style={{fontSize:".68rem",color:"var(--accent)",marginLeft:6}}>aujourd'hui</span>}
                       </td>
                       <td style={{textAlign:"right",fontWeight:600,color:"var(--accent)"}}>
